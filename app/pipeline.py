@@ -97,6 +97,10 @@ class CameraWorker(threading.Thread):
         self._frame: tuple | None = None        # (seq, frame) newest picture from the camera (reader thread)
         self._frame_ready = threading.Event()
         self._need_frame = threading.Event()    # the analysis is waiting for a picture
+        self.abilities = None                   # the cameras' own person detection (set by the server)
+        self._camera_wake = threading.Event()   # the camera itself just said "person"
+        self._idle = False                      # the camera itself says nobody is there: look rarely
+        self.idle_skips = 0
         self.viewed_at = 0.0                    # last time the dashboard asked for the live picture
         self._view_seq = 0                      # frame number of the live picture last made
         self._view_lock = threading.Lock()
@@ -286,9 +290,14 @@ class CameraWorker(threading.Thread):
     def _analyse(self, frame: np.ndarray, ts: float) -> bool:
         """One picture through the analysis; an error in one picture never stops the camera.
         False when the shared detector had no time for this picture (the camera tries its next one)."""
+        self._idle = False
         try:
             if self.hazard is not None:
                 self.hazard.offer(self, frame, ts)      # fire and smoke: looked at separately, never waits
+            if self._camera_says_nobody(ts):
+                self._idle = True
+                self.idle_skips += 1
+                return False
             moving = self._moving(frame)
             dets = None
             if self.detector is not None and self._model is None:
@@ -310,6 +319,18 @@ class CameraWorker(threading.Thread):
                 except Exception:  # noqa: BLE001
                     log.exception("camera %s: detector could not be reloaded", self.id)
             return True
+
+    def _camera_says_nobody(self, ts: float) -> bool:
+        """The camera finds people by itself, its news is fresh, it sees nobody, nobody is being followed here,
+        and this camera was looked at less than 30 s ago: leave the computer free (it still looks every 30 s)."""
+        if not self.cfg["detector"].get("camera_events", True) or self.abilities is None or not self.analysed_at:
+            return False
+        if ts - self.analysed_at >= QUIET_S or any(s.ok for s in self._seen):
+            return False
+        try:
+            return bool(self.abilities.quiet(self.id))
+        except Exception:  # noqa: BLE001
+            return False
 
     def _note_offline(self) -> None:
         """Alert once when a camera that was working stops sending pictures for 2 minutes."""
@@ -431,6 +452,11 @@ class CameraWorker(threading.Thread):
                 self._offline_since = None
                 self._was_online = True
                 if not self._analyse(frame, t0):
+                    if self._idle:
+                        # the camera itself sees nobody: wait for its news (or a second, for fire and smoke)
+                        self._camera_wake.wait(1.0)
+                        self._camera_wake.clear()
+                        continue
                     # quiet, or the shared detector was busy with other cameras: look again at a newer picture
                     self.stop_event.wait(max(target_dt, 0.25))
                     continue
