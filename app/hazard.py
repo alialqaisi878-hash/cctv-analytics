@@ -2,8 +2,8 @@
 
 It runs in its own thread next to the people detector and takes only the pictures the cameras already have,
 so it adds little work: with 32 cameras and a look every 5 seconds that is about 6 pictures a second,
-done in batches. One sighting is not enough: flames or smoke must be seen in 2 of the last 3 looks at the
-same camera, so a red light or a reflection in one picture does not wake anyone up at night.
+done in batches. One sighting is not enough: flames must be seen in 2 of the last 3 looks at the same camera
+(smoke alone: 3 of the last 4, and on a bare wall only when the model is very sure), so a red light or a reflection in one picture does not wake anyone up at night.
 
 Model: YOLOv8n trained on fire and smoke by luminous0219 (github.com/luminous0219/fire-and-smoke-detection-yolov8,
 AGPL-3.0, see app/models/fire/LICENSE). Classes: 0 fire, 1 smoke (read from the model itself).
@@ -26,10 +26,12 @@ log = logging.getLogger("cctv.hazard")
 ROOT = Path(__file__).resolve().parent.parent
 MODEL = Path(__file__).resolve().parent / "models" / "fire" / "fire_smoke.pt"
 MODEL_SHA256 = "0547e7e022668a205578ab27c1a0ba6c4342fd768b79f99b880693f8ecfe8495"
-NEED, OF = 2, 3          # seen in 2 of the last 3 looks at a camera before alerting
+NEED, OF = 2, 3          # fire: seen in 2 of the last 3 looks at a camera before alerting
+SMOKE_NEED, SMOKE_OF = 3, 4  # smoke alone: 3 of the last 4 looks (sunlight moving on a wall comes and goes)
 SMALL_W, SMALL_H = 160, 120
 CHANGED = 3.0            # how much (0-255) more than the rest of the picture the spot must have changed since the last look
 GREY_SMOKE = 0.85        # black-and-white night pictures: plain walls look like smoke to the model, so be far surer
+PLAIN_EDGES, PLAIN_SAT = 12.0, 30.0   # a plain, colourless surface (a bare wall in sunlight): the same, by day too
 
 
 def _is_grey(frame: np.ndarray) -> bool:
@@ -38,6 +40,23 @@ def _is_grey(frame: np.ndarray) -> bool:
     small = cv2.resize(frame, (64, 48), interpolation=cv2.INTER_AREA).astype(np.int16)
     spread = np.abs(small[..., 0] - small[..., 1]) + np.abs(small[..., 1] - small[..., 2])
     return float(np.percentile(spread, 90)) < 8       # a little colour (a lamp, the time stamp) is allowed
+
+
+def _plain(frame: np.ndarray, box) -> bool:
+    """The spot is a bare surface: hardly any edges and hardly any colour (2026-11-29: "smoke" 52-82% on the
+    sunlit white walls next to three of Ali's cameras). Smoke over shelves, boxes or people keeps their edges."""
+    import cv2
+    fh, fw = frame.shape[:2]
+    x1, y1, x2, y2 = (int(round(v)) for v in box)
+    crop = frame[max(0, y1):min(fh, y2), max(0, x1):min(fw, x2)]
+    if crop.size == 0:
+        return True
+    k = 320.0 / fw                                  # measured at one size, whatever the camera sends
+    crop = cv2.resize(crop, (max(1, int(crop.shape[1] * k)), max(1, int(crop.shape[0] * k))), interpolation=cv2.INTER_AREA)
+    grey = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    edges = float(np.abs(cv2.Laplacian(grey, cv2.CV_32F)).mean()) if min(grey.shape) >= 3 else 0.0
+    sat = float(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)[..., 1].mean())
+    return edges < PLAIN_EDGES and sat < PLAIN_SAT
 
 
 def _kind(name: str) -> str | None:
@@ -180,6 +199,8 @@ class HazardWatch:
                     if kind == "smoke" and grey and float(c) < max(sure["smoke"], GREY_SMOKE):
                         continue
                     x1, y1, x2, y2 = (float(v) for v in xyxy)
+                    if kind == "smoke" and float(c) < max(sure["smoke"], GREY_SMOKE) and _plain(frame, (x1, y1, x2, y2)):
+                        continue
                     if (x2 - x1) * (y2 - y1) < float(h.get("min_area", 0.0005)) * fw * fh:
                         continue                    # a few pixels: noise
                     hits.append((kind, float(c), (x1, y1, x2, y2)))
@@ -217,10 +238,11 @@ class HazardWatch:
                 if float(diff[b:f, a:e][keep].mean()) - base >= CHANGED:
                     live.append((k, c, (x1, y1, x2, y2)))
         hits = live
-        seen = self._seen.setdefault(worker.id, collections.deque(maxlen=OF))
+        seen = self._seen.setdefault(worker.id, collections.deque(maxlen=max(OF, SMOKE_OF)))
         seen.append({k for k, _, _ in hits})
         for kind in ("fire", "smoke"):
-            if sum(kind in s for s in seen) >= NEED and any(k == kind for k, _, _ in hits):
+            need, of = (NEED, OF) if kind == "fire" else (SMOKE_NEED, SMOKE_OF)
+            if sum(kind in s for s in list(seen)[-of:]) >= need and any(k == kind for k, _, _ in hits):
                 best = max(c for k, c, _ in hits if k == kind)
                 try:
                     worker.hazard_alert(ts, kind, best, frame, [b for k, _, b in hits if k == kind])

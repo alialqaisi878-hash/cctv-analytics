@@ -10,7 +10,11 @@ every picture the camera sends, at full quality, through a quick check that need
   4. alive: seen in at least 3 of the last 8 pictures at the same place, and flickering (its size
      changes from picture to picture, a phone screen or a reflection is steady).
 
-When all four hold, the camera alerts with the whole picture marked and a close-up of the flame.
+Near a person (now or in the last 3 seconds) a spot must also have a white-hot middle and keep still: skin, a shoe
+or a sunlit door edge moving as someone walks past is warm coloured too. Nothing alerts in the first minute after
+the program starts, while it learns what is normal in the picture.
+
+When all of this holds, the camera alerts with the whole picture marked and a close-up of the flame.
 """
 from __future__ import annotations
 
@@ -36,6 +40,12 @@ BUSY = 3.0                  # ... but flame-like in this many older pictures (fa
 CELL = 16                   # busy places are remembered in squares of this many pixels
 WARMUP = 40                 # pictures to learn the busy places after the program starts, before the first alert
 SETTLE_S = 1.0              # seconds to settle after the background was learned anew (lights, exposure)
+WARMUP_S = 60.0             # ... and at least this long: 40 pictures are only a few seconds on a fast camera
+                            # (2026-11-30: a false alert 10 s after the program started)
+PEOPLE_S = 3.0              # where a person is or was in the last seconds ...
+HOT, HOT_PX = 250, 2        # ... a spot needs a white-hot middle (a real flame), not just warm colour (skin,
+                            # a shoe, a door edge in the sun moving as someone walks past)
+STILL = 8                   # ... and to stay at the same place (pixels): a lighter is held still to light
 
 
 class FlameWatch:
@@ -49,6 +59,8 @@ class FlameWatch:
         self._delay: collections.deque = collections.deque(maxlen=DELAY)   # the last flame masks, not yet in _busy
         self._busy: np.ndarray | None = None                                # how often each place looked flame-like
         self._renewed_at = float("-inf")    # when the background was last learned anew
+        self._started_at: float | None = None
+        self._people: collections.deque = collections.deque()             # (time, person boxes) of the last seconds
         self._alerted_at = float("-inf")
         self.checked = 0
         self.dropped = 0
@@ -98,6 +110,8 @@ class FlameWatch:
     def check(self, frame: np.ndarray, ts: float) -> list[tuple]:
         """One picture. Returns the flame-like spots found in it (for tests); alerts when one is confirmed."""
         self.checked += 1
+        if self._started_at is None:
+            self._started_at = ts
         fh, fw = frame.shape[:2]
         k = WIDTH / fw
         small = cv2.resize(frame, (WIDTH, max(1, int(fh * k))), interpolation=cv2.INTER_AREA) if fw > WIDTH else frame
@@ -153,11 +167,16 @@ class FlameWatch:
                 if min(w, h) < 2:
                     continue                    # a one-pixel line: the edge of a letter or a wire, never a flame
                 bright = float(val[y:y + h, x:x + w].mean())
-                spots.append((float(cents[i][0]), float(cents[i][1]), area, bright, (x, y, w, h)))
+                hot = int((val[y:y + h, x:x + w] >= HOT).sum())
+                spots.append((float(cents[i][0]), float(cents[i][1]), area, bright, (x, y, w, h), hot))
         self._recent.append(spots)
+        people = self._people_boxes(ts, k)
         settling = ts - self._renewed_at <= SETTLE_S
+        warming = self.checked <= WARMUP or ts - self._started_at < WARMUP_S
         for s in spots:
-            if self.checked <= WARMUP or (settling and self._seen_before(s)) or not self._alive(s):
+            if warming or (settling and self._seen_before(s)) or not self._alive(s):
+                continue
+            if self._on_person(s, people) and not self._hot_and_still(s):
                 continue
             x, y, w, h = s[4]
             box = (x / k, y / k, (x + w) / k, (y + h) / k)
@@ -165,6 +184,35 @@ class FlameWatch:
             self._alert(ts, frame, box)
             break
         return spots
+
+    def _people_boxes(self, ts: float, k: float) -> list[tuple]:
+        """Where people are now or were in the last seconds, at the checked picture's size, a little larger."""
+        try:
+            now = [tuple(float(v) * k for v in t[1]) for t in list(getattr(self.worker, "_tracks", None) or [])]
+        except Exception:  # noqa: BLE001
+            now = []
+        self._people.append((ts, now))
+        while self._people and ts - self._people[0][0] > PEOPLE_S:
+            self._people.popleft()
+        out = []
+        for _, boxes in self._people:
+            for x1, y1, x2, y2 in boxes:
+                mx, my = 0.15 * (x2 - x1), 0.1 * (y2 - y1)
+                out.append((x1 - mx, y1 - my, x2 + mx, y2 + my))
+        return out
+
+    @staticmethod
+    def _on_person(s, people) -> bool:
+        x, y = s[0], s[1]
+        return any(x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2 in people)
+
+    def _hot_and_still(self, s) -> bool:
+        """A real flame in a hand: a white-hot middle, at the same place in the pictures it was seen in."""
+        same = [t for spots in self._recent for t in spots if abs(t[0] - s[0]) <= NEAR and abs(t[1] - s[1]) <= NEAR]
+        if sum(t[5] >= HOT_PX for t in same) < NEED:
+            return False
+        xs, ys = [t[0] for t in same], [t[1] for t in same]
+        return max(xs) - min(xs) <= STILL and max(ys) - min(ys) <= STILL
 
     def _seen_before(self, s) -> bool:
         """This place looked flame-like before (the clock's digits do, again and again; a new fire does not)."""

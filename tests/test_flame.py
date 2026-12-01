@@ -33,15 +33,20 @@ def _lighter(f, x=384, y=140):
     cv2.ellipse(f, (x, y + h // 3), (1, max(1, h // 2)), 0, 0, 360, (210, 250, 255), -1)
 
 
-def _watch(cfg, draw, n=120, fps=12.0):  # noqa: F811
+WARM = 62.0        # the watcher says nothing in its first minute; the scenes below start after that
+
+
+def _watch(cfg, draw, n=120, fps=12.0, w=None):  # noqa: F811
     from app.flame import FlameWatch
-    w = Catch()
+    w = w or Catch()
     fw = FlameWatch(w, cfg)
     fw.stop()
-    for i in range(n):
+    warm = int(WARM * fps)
+    for i in range(-warm, n):
         f = _scene(i)
-        draw(f, i / fps)
-        fw.check(cv2.imdecode(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 70])[1], 1), 1000 + i / fps)
+        if i >= 0:
+            draw(f, i / fps)
+        fw.check(cv2.imdecode(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 70])[1], 1), 1000 + WARM + i / fps)
     return w.alerts
 
 
@@ -49,7 +54,7 @@ def test_lighter_for_a_third_of_a_second_is_caught(cfg):  # noqa: F811
     alerts = _watch(cfg, lambda f, t: _lighter(f) if 5.0 <= t < 5.34 else None)
     assert len(alerts) == 1
     ts, (x1, y1, x2, y2) = alerts[0]
-    assert 1005.0 <= ts <= 1005.4 and x1 <= 384 <= x2 + 1 and y1 - 12 <= 140 <= y2 + 12
+    assert 1005.0 + WARM <= ts <= 1005.4 + WARM and x1 <= 384 <= x2 + 1 and y1 - 12 <= 140 <= y2 + 12
 
 
 def test_lamps_leds_screens_and_lights_do_not_alert(cfg):  # noqa: F811
@@ -126,3 +131,56 @@ def test_camera_clock_is_not_a_flame(cfg):  # noqa: F811
         q = int(rng.integers(35, 80))
         fw.check(cv2.imdecode(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, q])[1], 1), 1000 + t)
     assert w.alerts == []
+
+
+def test_nothing_in_the_first_minute(cfg):  # noqa: F811
+    """2026-11-30: a "small flame" 10 s after the program started, before it knew what is normal there."""
+    from app.flame import FlameWatch
+    w = Catch()
+    fw = FlameWatch(w, cfg)
+    fw.stop()
+    fps = 25.0
+    for i in range(int(fps * 20)):
+        f = _scene(i)
+        if i / fps >= 5:
+            _lighter(f)
+        fw.check(f, 1000 + i / fps)
+    assert w.alerts == []
+
+
+class Walker(Catch):
+    """A person the people detector found, walking right to left (2026-11-29/30: warm skin, a shoe and a sunlit
+    door edge next to people walking past were taken for small flames)."""
+    def __init__(self):
+        super().__init__()
+        self._tracks = []
+
+
+def _person_scene(w, legs_hot=False):
+    def draw(f, t):
+        x = int(600 - 60 * t)
+        w._tracks = [(1, (x - 30, 120, x + 30, 400), (x, 400))]
+        cv2.rectangle(f, (x - 30, 120), (x + 30, 400), (60, 60, 70), -1)
+        # warm, changing patches on the person: skin, a shoe catching the sun (bright, but not white-hot)
+        h = 6 + int(4 * abs(np.sin(7 * t)))
+        cv2.ellipse(f, (x - 10, 380), (6, h), 0, 0, 360, (40, 150, 235) if not legs_hot else (0, 140, 255), -1)
+        cv2.ellipse(f, (x + 12, 200), (4, h // 2 + 2), 0, 0, 360, (90, 180, 235), -1)
+    return draw
+
+
+def test_warm_patches_on_a_walking_person_are_not_a_flame(cfg):  # noqa: F811
+    cfg["hazard"]["flame_cooldown_minutes"] = 0
+    w = Walker()
+    assert _watch(cfg, _person_scene(w), n=200, w=w) == []
+
+
+def test_lighter_held_by_a_person_is_still_caught(cfg):  # noqa: F811
+    w = Walker()
+
+    def draw(f, t):
+        w._tracks = [(1, (330, 100, 440, 420), (385, 420))]      # someone standing, lighting a cigarette
+        cv2.rectangle(f, (330, 160), (440, 420), (60, 60, 70), -1)
+        if 5.0 <= t < 5.5:
+            _lighter(f)
+    alerts = _watch(cfg, draw, w=w)
+    assert len(alerts) == 1
