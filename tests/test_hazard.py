@@ -44,6 +44,10 @@ class FakeFireModel:
                 rows.append([50, 50, 400, 300, 0.67, 1])    # a white wall at night the model takes for smoke
             if px == (0, 200, 255):
                 rows.append([50, 50, 400, 300, 0.7, 1])     # colour picture, sure enough
+            if px == (0, 201, 255):
+                rows.append([400, 40, 620, 460, 0.75, 1])   # the sunlit wall next to the camera, by day
+            if px == (0, 202, 255):
+                rows.append([100, 100, 300, 300, 0.7, 1])   # real smoke over shelves
             if px == (128, 128, 128):
                 rows.append([50, 50, 400, 300, 0.4, 1])     # below the smoke threshold (0.5)
             out.append(_R(rows))
@@ -198,3 +202,42 @@ def test_person_walking_through_is_not_smoke_moving(cfg):  # noqa: F811
         assert _wait(lambda: hz.looks == i + 1)
     time.sleep(0.1)
     assert notes.sent == []
+
+
+def _shop(n, marker, sun=True):
+    """A daytime shop: shelves with things on them on the left, a bare white wall on the right."""
+    rng = np.random.default_rng(0)
+    f = np.zeros((480, 640, 3), np.uint8)
+    f[:] = (120, 140, 160)
+    for y in range(60, 460, 40):
+        for x in range(20, 360, 30):
+            f[y:y + 25, x:x + 20] = rng.integers(0, 255, 3)
+    f[:, 400:] = 205 + (n % 2) * 25 * sun             # the sun on the wall comes and goes
+    f[0, 0] = marker
+    return f
+
+
+def test_sunlit_wall_is_not_smoke(cfg):  # noqa: F811
+    """2026-11-29: "smoke 52-82%" on the bare walls beside three of Ali's cameras, in daylight."""
+    hz, w, notes = _setup(cfg)
+    for i in range(6):
+        hz.offer(w, _shop(i, (0, 201, 255)), time.time())
+        assert _wait(lambda: hz.looks == i + 1)
+    time.sleep(0.1)
+    assert notes.sent == []
+
+
+def test_smoke_needs_three_of_four_looks(cfg):  # noqa: F811
+    hz, w, notes = _setup(cfg)
+    for i in range(3):
+        f = _shop(i, (0, 202, 255), sun=False)
+        f[100:300, 100:300] = (f[100:300, 100:300] * 0.5 + 90 + 20 * (i % 2)).astype(np.uint8)   # drifting smoke
+        hz.offer(w, f, time.time())
+        assert _wait(lambda: hz.looks == i + 1)
+        time.sleep(0.1)
+        assert notes.sent == []                     # the first look has nothing to compare with, then 2 of 3
+    f = _shop(3, (0, 202, 255), sun=False)
+    f[100:300, 100:300] = (f[100:300, 100:300] * 0.5 + 110).astype(np.uint8)
+    hz.offer(w, f, time.time())
+    assert _wait(lambda: len(notes.sent) == 1)
+    assert notes.sent[0][0] == "smoke"
