@@ -2,8 +2,12 @@
 
 This reads only (model, firmware, which smart rules it has and which are switched on), once per camera, with the
 same user and password the camera's video already uses. If that login is refused it stops at once and does not try
-again, so a camera never locks the account. The answers are shown in the program check, so the next version can take
-people and counts from the cameras that do it themselves and leave the computer free.
+again, so a camera never locks the account. The answers are shown in the program check.
+
+Cameras that find people themselves ("smart motion: human") also tell the program, live, when they see someone
+(their event stream). While such a camera says nobody is there, the program looks at it only every 30 seconds
+instead of several times a second, which leaves the computer free; the moment the camera says "person", the program
+looks at once.
 """
 from __future__ import annotations
 
@@ -11,7 +15,7 @@ import logging
 import re
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 log = logging.getLogger("cctv.camera_api")
 
@@ -30,6 +34,132 @@ def login_of(source: str) -> tuple[str, str, str] | None:
     if not u.hostname:
         return None
     return u.hostname, unquote(u.username or ""), unquote(u.password or "")
+
+
+# events a Dahua camera sends when it sees a person by itself (its own "smart motion: human", lines and areas)
+HUMAN_EVENTS = ("SmartMotionHuman", "CrossLineDetection", "CrossRegionDetection", "FaceDetection", "ManNumDetection",
+                "NumberStat")
+HUMAN_HOLD_S = 10.0     # after the camera's last "person" news, the program keeps looking at it this long
+STALE_S = 20.0          # no news at all (not even its heartbeat) for this long: the camera's news is not trusted
+
+
+def channel_of(source: str) -> int:
+    """The camera's channel in a Dahua address (1 on a camera, 1-N on a recorder)."""
+    try:
+        return max(1, int(parse_qs(urlsplit(str(source)).query).get("channel", ["1"])[0]))
+    except (TypeError, ValueError):
+        return 1
+
+
+def parse_event(line: str) -> tuple[str, str, int] | None:
+    """(code, Start|Stop|Pulse, channel index from 0) of one line of the camera's event stream, or None."""
+    line = line.strip()
+    if not line.startswith("Code="):
+        return None
+    parts = {}
+    for p in line.split(";"):
+        k, sep, v = p.partition("=")
+        if sep and k in ("Code", "action", "index"):
+            parts[k] = v.strip()
+    try:
+        idx = int(parts.get("index", "0"))
+    except ValueError:
+        idx = 0
+    return parts.get("Code", ""), parts.get("action", ""), idx
+
+
+class CameraEvents:
+    """Listens to one camera's own person detection (its events), so the program looks hard at a camera only
+    while that camera says a person is there. Reads only; stops for good if the login is refused."""
+
+    def __init__(self, host: str, user: str, password: str, channels: set[int] | None = None, stream=None):
+        self.host, self._auth = host, (user, password)
+        self.channels = channels or {1}
+        self.status = "connecting"
+        self.alive_at = 0.0                     # last line of any kind (the camera's heartbeat too)
+        self.human_at: dict[int, float] = {}    # channel -> last time the camera said "person"
+        self.active: dict[int, set] = {}        # channel -> rules that said Start and not yet Stop
+        self.events = 0
+        self.wake = None                        # called with the channel when a person appears
+        self._stop = threading.Event()
+        self._stream = stream                   # tests pass a fake stream of lines
+        threading.Thread(target=self._run, daemon=True, name=f"camera-events-{host}").start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def live(self, now: float | None = None) -> bool:
+        return self.status == "listening" and (now or time.time()) - self.alive_at < STALE_S
+
+    def sees_person(self, channel: int = 1, now: float | None = None) -> bool:
+        now = now or time.time()
+        if self.active.get(channel):
+            return True
+        return now - self.human_at.get(channel, float("-inf")) < HUMAN_HOLD_S
+
+    def feed(self, line: str) -> None:
+        now = time.time()
+        self.alive_at = now
+        ev = parse_event(line)
+        if not ev or ev[0] not in HUMAN_EVENTS:
+            return
+        code, action, idx = ev
+        ch = idx + 1
+        self.events += 1
+        self.human_at[ch] = now
+        rules = self.active.setdefault(ch, set())
+        if action == "Stop":
+            rules.discard(code)
+        else:
+            started = not rules
+            if action == "Start":
+                rules.add(code)
+            if started and self.wake:
+                try:
+                    self.wake(ch)
+                except Exception:  # noqa: BLE001
+                    log.exception("camera events: wake failed")
+
+    def _lines(self):
+        if self._stream is not None:
+            yield from self._stream()
+            return
+        import httpx
+        codes = ",".join(HUMAN_EVENTS)
+        url = f"http://{self.host}/cgi-bin/eventManager.cgi?action=attach&codes=[{codes}]&heartbeat=5"
+        with httpx.Client(auth=httpx.DigestAuth(*self._auth), timeout=httpx.Timeout(TIMEOUT, read=30.0)) as c:
+            with c.stream("GET", url) as r:
+                if r.status_code == 401:
+                    raise PermissionError("login refused")
+                if r.status_code != 200:
+                    raise LookupError(f"HTTP {r.status_code}")
+                self.status = "listening"
+                self.alive_at = time.time()
+                yield from r.iter_lines()
+
+    def _run(self) -> None:
+        backoff = 5.0
+        while not self._stop.is_set():
+            try:
+                for line in self._lines():
+                    if self._stop.is_set():
+                        return
+                    if self.status != "listening":
+                        self.status = "listening"
+                    self.feed(line)
+                    backoff = 5.0
+                self.status = "disconnected"
+            except PermissionError:
+                self.status = "login refused (not tried again)"
+                return
+            except LookupError as e:
+                self.status = f"camera does not send events ({e})"
+                return
+            except Exception as e:  # noqa: BLE001
+                self.status = f"disconnected ({type(e).__name__})"
+            self.active.clear()
+            self._stop.wait(backoff)
+            backoff = min(backoff * 2, 120.0)
 
 
 def _kv(text: str) -> dict[str, str]:
@@ -90,6 +220,9 @@ class CameraAbilities:
 
     def __init__(self):
         self.found: dict[str, dict] = {}
+        self.events: dict[str, tuple[CameraEvents, int]] = {}     # camera -> (its event listener, its channel)
+        self._listeners: dict[tuple, CameraEvents] = {}           # one listener per camera or recorder login
+        self.wake = None                                          # called with the camera id when a person appears
         self._lock = threading.Lock()
         self._todo: list[tuple[str, str]] = []
         self._thread: threading.Thread | None = None
@@ -113,8 +246,39 @@ class CameraAbilities:
                 cam_id, source = self._todo.pop(0)
             host, user, pw = login_of(source)
             self.found[cam_id] = probe(host, user, pw)
+            self._listen(cam_id, source)
             log.info("camera %s abilities: %s", cam_id, {k: v for k, v in self.found[cam_id].items() if k != "checked_at"})
             time.sleep(0.5)
+
+    def _listen(self, cam_id: str, source: str) -> None:
+        """Follow the camera's own person detection when it has it switched on."""
+        a = self.found.get(cam_id) or {}
+        if a.get("status") != "ok" or not (a.get("human_motion") or set(a.get("on") or []) & set(HUMAN_EVENTS)):
+            return
+        host, user, pw = login_of(source)
+        ch = channel_of(source)
+        with self._lock:
+            ev = self._listeners.get((host, user))
+            if ev is None:
+                ev = self._listeners[(host, user)] = CameraEvents(host, user, pw, {ch})
+                ev.wake = lambda c, ev=ev: self._woken(ev, c)
+            ev.channels.add(ch)
+            self.events[cam_id] = (ev, ch)
+
+    def _woken(self, ev: CameraEvents, ch: int) -> None:
+        if not self.wake:
+            return
+        for cam_id, (e, c) in list(self.events.items()):
+            if e is ev and c == ch:
+                self.wake(cam_id)
+
+    def quiet(self, cam_id: str, now: float | None = None) -> bool:
+        """True when the camera itself is watching for people, its news is fresh, and it sees nobody."""
+        got = self.events.get(cam_id)
+        if not got:
+            return False
+        ev, ch = got
+        return ev.live(now) and not ev.sees_person(ch, now)
 
     def describe(self, cam_id: str) -> str:
         a = self.found.get(cam_id)
@@ -125,4 +289,12 @@ class CameraAbilities:
         hm = {None: "?", True: "on", False: "off"}[a["human_motion"]]
         return (f"camera's own abilities: model {a['model'] or '?'}, firmware {a['firmware'] or '?'}, "
                 f"people rules it has {','.join(a['can']) or 'none'}, switched on {','.join(a['on']) or 'none'}, "
-                f"human motion detection {hm}")
+                f"human motion detection {hm}" + self._events_text(cam_id))
+
+    def _events_text(self, cam_id: str) -> str:
+        got = self.events.get(cam_id)
+        if not got:
+            return ", its own person news: not used"
+        ev, ch = got
+        now = "person now" if ev.sees_person(ch) else "nobody"
+        return f", its own person news: {ev.status}, {ev.events} so far, {now}"

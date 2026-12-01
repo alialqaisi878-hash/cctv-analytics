@@ -52,6 +52,7 @@ class App:
         self.detector: SharedDetector | None = None    # one model for all cameras, started with the first camera
         self.hazard = HazardWatch(cfg)                  # fire and smoke (its model loads only when switched on)
         self.abilities = CameraAbilities()             # what each Dahua camera can do by itself (read once)
+        self.abilities.wake = self._camera_saw_person
         if start_cameras:
             for cam in cfg["cameras"]:
                 if cam["enabled"]:
@@ -66,10 +67,16 @@ class App:
         if self.detector is None:
             self.detector = SharedDetector(self.cfg)
         w = CameraWorker(cam, self.cfg, self.db, self.faces, self.notifier, self.maps, self.detector, self.hazard)
+        w.abilities = self.abilities
         self.workers[cam["id"]] = w
         w.start()
         self.abilities.check(cam["id"], str(cam.get("source", "")))   # what the camera can do by itself
         return w
+
+    def _camera_saw_person(self, cam_id: str) -> None:
+        w = self.workers.get(cam_id)
+        if w is not None:
+            w._camera_wake.set()
 
     def _housekeeping(self):
         """Retention cleanup every hour + scheduled daily report."""
@@ -637,7 +644,8 @@ def create_app(cfg: dict, start_cameras: bool = True) -> FastAPI:
             sn = w.snapshot()
             lines.append(f"  {sn['name']} [{cam['id']}]: {sn['status']}, thread alive {w.is_alive()}, {sn['stream'] or '-'} {sn['size'] or '-'}, "
                          f"reading {sn['read_fps']}/s, analysing {sn['fps']}/s, last analysis {sn['analysed_ago']} s ago, "
-                         f"people {sn['people_now']}, detector's best guess {sn['best_conf']}, errors {w.errors}"
+                         f"people {sn['people_now']}, detector's best guess {sn['best_conf']}, errors {w.errors}, "
+                         f"left alone because the camera saw nobody {w.idle_skips} times"
                          + (f", last error: {sn['error']}" if sn["error"] else ""))
             own = core.abilities.describe(cam["id"])
             if own:

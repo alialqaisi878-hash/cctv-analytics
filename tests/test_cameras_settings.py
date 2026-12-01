@@ -205,3 +205,137 @@ def test_each_camera_can_have_its_own_sensitivity(cfg_path):
     assert [x.get("confidence") for x in config.load_config(cfg_path)["cameras"]] == [0.3]
     assert c.put("/api/cameras/door/confidence", json={"confidence": None}).json()["confidence"] is None
     assert [x.get("confidence") for x in config.load_config(cfg_path)["cameras"]] == [None]
+
+
+class _EventServer:
+    """A pretend Dahua camera: its event stream sends what the test gives it (or refuses every login)."""
+
+    def __init__(self, lines=(), refuse=False):
+        import http.server
+        self.asked = []
+        me = self
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                me.asked.append(self.path)
+                if refuse:
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Digest realm="Login to cam", nonce="abc", qop="auth"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=myboundary")
+                self.end_headers()
+                for ln in lines:
+                    self.wfile.write((ln + "\r\n").encode())
+                    self.wfile.flush()
+                    time.sleep(0.05)
+                time.sleep(1.5)
+
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.host = f"127.0.0.1:{self.srv.server_address[1]}"
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.srv.shutdown()
+
+
+import time  # noqa: E402
+
+
+def _until(cond, s=5.0):
+    end = time.time() + s
+    while time.time() < end and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def test_camera_tells_when_it_sees_a_person():
+    """Ali's cameras (DH-IPC-HDW1639T-A-IL) find people themselves ("smart motion: human") but do not count."""
+    from app import camera_api
+    assert camera_api.parse_event("Code=SmartMotionHuman;action=Start;index=2;data={}") == ("SmartMotionHuman", "Start", 2)
+    assert camera_api.parse_event("Heartbeat") is None and camera_api.parse_event("--myboundary") is None
+    assert camera_api.channel_of("rtsp://u:p@nvr/cam/realmonitor?channel=3&subtype=0") == 3
+    srv = _EventServer(["--myboundary", "Content-Type: text/plain", "", "Heartbeat",
+                        "Code=VideoMotion;action=Start;index=0",               # plain motion (a shadow): not a person
+                        "Code=SmartMotionHuman;action=Start;index=0;data={}"])
+    try:
+        woke = []
+        ev = camera_api.CameraEvents(srv.host, "admin", "pw", {1})
+        ev.wake = woke.append
+        assert _until(lambda: ev.events == 1)
+        assert ev.live() and ev.sees_person(1) and not ev.sees_person(2) and woke == [1]
+        assert "attach" in srv.asked[0] and "SmartMotionHuman" in srv.asked[0]
+        ev.feed("Code=SmartMotionHuman;action=Stop;index=0")
+        assert ev.sees_person(1)                                    # kept a few seconds after the person left
+        assert not ev.sees_person(1, now=time.time() + camera_api.HUMAN_HOLD_S + 1)
+        ev.stop()
+    finally:
+        srv.close()
+
+
+def test_camera_events_refused_login_is_not_tried_again():
+    from app import camera_api
+    srv = _EventServer(refuse=True)
+    try:
+        ev = camera_api.CameraEvents(srv.host, "admin", "bad", {1})
+        assert _until(lambda: ev.status.startswith("login refused"))
+        n = len(srv.asked)
+        time.sleep(1.0)
+        assert len(srv.asked) == n <= 2 and not ev.live()       # one try (and the password answer), never again
+    finally:
+        srv.close()
+
+
+def test_quiet_camera_is_left_alone_and_wakes_at_once(cfg_path):
+    """While the camera itself sees nobody, the program looks at it only every 30 s: much less work."""
+    import numpy as np
+    from app import camera_api
+    from app.db import Database
+    from app.pipeline import QUIET_S, CameraWorker
+    cfg = config.load_config(cfg_path)
+
+    lines = []
+    ev = camera_api.CameraEvents("cam", "u", "p", {1}, stream=lambda: iter(lines))
+    ev.stop()
+    ev.status, ev.alive_at = "listening", time.time()
+    ab = camera_api.CameraAbilities()
+    ab.events["c1"] = (ev, 1)
+    woke = []
+    ab.wake = woke.append
+    ev.wake = lambda c: ab._woken(ev, c)
+
+    cam = dict(cfg["cameras"][0], id="c1")
+    w = CameraWorker(cam, cfg, Database(cfg["database"], cfg["timezone"]))
+    w.abilities = ab
+    calls = []
+
+    class Det:
+        busy = 0.0
+
+        def detect(self, cam_id, frame, weight, since):
+            calls.append(cam_id)
+            return []
+    w.detector, w._model = Det(), None
+    frame = np.zeros((120, 160, 3), np.uint8)
+    now = time.time()
+    w.analysed_at = now - 1
+    assert w._analyse(frame, now) is False and w._idle and calls == []          # camera sees nobody
+    w.analysed_at = now - QUIET_S - 1
+    assert w._analyse(frame, now) is True and calls == ["c1"]                    # still looked at every 30 s
+    w.analysed_at = time.time() - 1
+    ev.feed("Code=SmartMotionHuman;action=Start;index=0")
+    assert woke == ["c1"]
+    assert w._analyse(frame, time.time()) is True and calls == ["c1", "c1"]      # the camera says "person": look
+    ev.alive_at = time.time() - camera_api.STALE_S - 1
+    ev.active.clear()
+    ev.human_at.clear()
+    w.analysed_at = time.time() - 1
+    assert not ab.quiet("c1")                                                    # no fresh news: not trusted
+    cfg["detector"]["camera_events"] = False
+    ev.alive_at = time.time()
+    assert ab.quiet("c1") and not w._camera_says_nobody(time.time())            # switched off in the settings
