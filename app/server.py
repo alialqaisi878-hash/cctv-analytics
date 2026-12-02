@@ -101,6 +101,23 @@ class App:
             time.sleep(30)
 
 
+def _own_addresses() -> set[str]:
+    """This computer's own addresses: the program's own connections to the cameras are not "someone watching"."""
+    import socket
+    out = {"127.0.0.1"}
+    try:
+        out.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("192.168.1.1", 9))        # no packet is sent: only picks the address used on the network
+            out.add(s.getsockname()[0])
+    except OSError:
+        pass
+    return out
+
+
 def create_app(cfg: dict, start_cameras: bool = True) -> FastAPI:
     core = App(cfg, start_cameras)
     db = core.db
@@ -164,6 +181,13 @@ def create_app(cfg: dict, start_cameras: bool = True) -> FastAPI:
             snap["confidence"] = cam.get("confidence")          # this camera's own sensitivity (None = general)
             out.append(snap)
         return out
+
+    @api.get("/api/cameras/watchers")
+    def camera_watchers():
+        """Who has each camera open right now (phones apart), asked from the cameras themselves."""
+        rows = core.abilities.watchers(list(cfg["cameras"]), _own_addresses())
+        return {"cameras": rows, "phones": sum(r["phones"] for r in rows if not r.get("shared")) +
+                sum({id(r["users"]): r["phones"] for r in rows if r.get("shared")}.values())}
 
     @api.post("/api/cameras/add")
     def add_camera(payload: dict = Body(...)):
