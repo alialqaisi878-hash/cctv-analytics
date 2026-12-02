@@ -24,6 +24,7 @@ PERSON = 0  # COCO class id
 MIN_PERSON_H = 0.04    # boxes smaller than this part of the picture height are ignored
 HOLD_S = 3.0           # a person the detector misses for a moment still counts for this long
 QUIET_S = 30.0          # when the detector is busy, a camera where nothing moves is still analysed this often
+CLOSE_S = 20.0         # nobody found: look closer (the picture in quarters) this often; 60 s when the PC is busy
 GHOST_S = 600          # things seen weakly and never accepted are remembered this long (so they are not "new" again)
 VIEW_WIDTH = 1280      # pictures shown/saved are scaled down to this width (cameras often send 4-8 MP)
 
@@ -88,6 +89,9 @@ class CameraWorker(threading.Thread):
         self._dt = 0.125                        # seconds between analyses (smoothed)
         self._last_ts = 0.0
         self.analysed_at = 0.0                  # when the last picture was analysed
+        self._close_at = 0.0                    # the last closer look (quarters) at this camera
+        self._close_found = -1e9                # when a closer look last found someone
+        self.close_looks = 0
         self.best_conf = 0.0                    # how sure the detector was about its best "person" lately
         self._best_at = 0.0
         self.last_error = ""                    # the last thing that went wrong while analysing (shown in the dashboard)
@@ -308,6 +312,7 @@ class CameraWorker(threading.Thread):
                 dets = self.detector.detect(self.id, frame, weight, self.analysed_at or None)
                 if dets is None:
                     return False
+                dets = self._closer_look(frame, ts, dets, weight)
             self._process(frame, ts, dets, moving)
             self.analysed_at = time.time()
             return True
@@ -320,12 +325,38 @@ class CameraWorker(threading.Thread):
                     log.exception("camera %s: detector could not be reloaded", self.id)
             return True
 
+    def _closer_look(self, frame: np.ndarray, ts: float, dets, weight: float):
+        """Nobody found in the whole picture: now and then look again at it in quarters. 2026-12-02 on Ali's
+        shop: a man sitting at the far desk, small and half behind the desk, was never seen in the whole picture."""
+        if not self.cfg["detector"].get("close_look", True) or not hasattr(self.detector, "detect_tiles"):
+            return dets
+        sure = float(self.cam.get("confidence") or self.cfg["detector"]["confidence"])
+        if any(c >= sure for _, c in dets):
+            return dets
+        if any(s.ok for s in self._seen) or ts - self._close_found < 60:
+            every = 0.0                         # someone is here (or the last closer look found someone): keep
+                                                # looking closely, or the person sitting still is lost again
+        else:
+            every = CLOSE_S * (3 if getattr(self.detector, "busy", 0.0) > 0.8 else 1)
+        if ts - self._close_at < every:
+            return dets
+        self._close_at = ts
+        more = self.detector.detect_tiles(self.id, frame, weight, self.analysed_at or None) or []
+        self.close_looks += 1
+        if any(c >= sure for _, c in more):
+            self._close_found = ts
+        out = list(dets)
+        for b, c in sorted(more, key=lambda d: -d[1]):      # the quarters overlap: the same person once
+            if all(_iou(b, o) <= 0.4 for o, _ in out):
+                out.append((b, c))
+        return out
+
     def _camera_says_nobody(self, ts: float) -> bool:
         """The camera finds people by itself, its news is fresh, it sees nobody, nobody is being followed here,
         and this camera was looked at less than 30 s ago: leave the computer free (it still looks every 30 s)."""
         if not self.cfg["detector"].get("camera_events", True) or self.abilities is None or not self.analysed_at:
             return False
-        if ts - self.analysed_at >= QUIET_S or any(s.ok for s in self._seen):
+        if ts - self.analysed_at >= QUIET_S or any(s.ok or ts - s.last < QUIET_S for s in self._seen):
             return False
         try:
             return bool(self.abilities.quiet(self.id))

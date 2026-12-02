@@ -22,6 +22,7 @@ import time
 log = logging.getLogger("cctv.detector")
 
 PERSON = 0  # COCO class id
+TILE = 0.6  # a closer look: each quarter is this part of the picture's width and height (they overlap)
 # OpenVINO hung for good when two models (people, fire) were prepared or ran at the same moment in two threads:
 # every use of a model engine goes through this lock, one at a time (each run still uses all the cores)
 ENGINE_LOCK = threading.RLock()
@@ -106,6 +107,40 @@ class SharedDetector:
         if req.error is not None:
             raise req.error
         return req.result
+
+    def detect_tiles(self, cam: str, frame, weight: float = 1.0, since: float | None = None, timeout: float = 6.0):
+        """A closer look: the picture in 4 overlapping quarters, each made as big as a whole picture, so a small or
+        half-hidden person (sitting at a far desk) is big enough for the detector. Boxes come back in the whole
+        picture's coordinates; None when the detector had no time."""
+        h, w = frame.shape[:2]
+        tw, th = int(w * TILE), int(h * TILE)
+        spots = [(x, y) for y in (0, h - th) for x in (0, w - tw)]
+        reqs = []
+        since = time.time() - 5 if since is None else since
+        with self._cond:
+            for i, (x, y) in enumerate(spots):
+                key = f"{cam}#close{i}"
+                old = self._pending.pop(key, None)
+                if old is not None:
+                    old.done.set()
+                r = _Request(key, frame[y:y + th, x:x + tw], weight, since)
+                self._pending[key] = r
+                reqs.append((r, x, y))
+            self._cond.notify()
+        out = []
+        end = time.time() + timeout
+        for r, x, y in reqs:
+            if not r.done.wait(max(end - time.time(), 0.01)):
+                with self._cond:
+                    if self._pending.get(r.cam) is r:
+                        del self._pending[r.cam]
+                        continue
+                if not r.done.wait(120):
+                    continue
+            if r.error is not None or r.result is None:
+                continue
+            out += [((b[0] + x, b[1] + y, b[2] + x, b[3] + y), c) for b, c in r.result]
+        return out
 
     def stop(self) -> None:
         self._stop.set()

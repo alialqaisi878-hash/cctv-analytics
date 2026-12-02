@@ -669,7 +669,7 @@ def create_app(cfg: dict, start_cameras: bool = True) -> FastAPI:
             lines.append(f"  {sn['name']} [{cam['id']}]: {sn['status']}, thread alive {w.is_alive()}, {sn['stream'] or '-'} {sn['size'] or '-'}, "
                          f"reading {sn['read_fps']}/s, analysing {sn['fps']}/s, last analysis {sn['analysed_ago']} s ago, "
                          f"people {sn['people_now']}, detector's best guess {sn['best_conf']}, errors {w.errors}, "
-                         f"left alone because the camera saw nobody {w.idle_skips} times"
+                         f"left alone because the camera saw nobody {w.idle_skips} times, closer looks {w.close_looks}"
                          + (f", last error: {sn['error']}" if sn["error"] else ""))
             own = core.abilities.describe(cam["id"])
             if own:

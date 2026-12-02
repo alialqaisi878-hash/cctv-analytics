@@ -374,7 +374,7 @@ def test_who_has_each_camera_open_on_a_phone(cfg_path, monkeypatch):
             {"id": "c", "name": "NVR 2", "source": "rtsp://admin:pw@10.0.0.9:554/cam/realmonitor?channel=2&subtype=0"},
             {"id": "d", "name": "Other", "source": "rtsp://10.0.0.7/Streaming/Channels/101"}]
     ab = camera_api.CameraAbilities()
-    rows = {r["id"]: r for r in ab.watchers(cams, {"10.9.9.9"}, ask=ask)}
+    rows = {r["id"]: r for r in ab.watchers(cams, {"10.9.9.9"}, ask=ask, name_of=lambda ip: "")}
     assert sorted(asked) == ["10.0.0.5", "10.0.0.9"]                     # a recorder is asked once
     assert rows["a"]["phones"] == 1 and rows["a"]["others"] == 1           # the program's own login is not counted
     assert [u["this_program"] for u in rows["a"]["users"]] == [False, False, True]
@@ -392,3 +392,44 @@ def test_who_has_each_camera_open_on_a_phone(cfg_path, monkeypatch):
     r = TestClient(create_app(cfg, start_cameras=False)).get("/api/cameras/watchers").json()
     assert r["phones"] == 3                                                # 1 on the camera + 2 on the recorder
     assert {c["id"]: c["phones"] for c in r["cameras"]} == {"a": 1, "b": 2, "c": 2, "d": 0}
+
+
+def test_recorder_recording_a_camera_is_not_a_viewer():
+    """2026-12-02 on Ali's cameras: every camera showed 2 "computers", both the recorder (DVRIP + Local)."""
+    from app import camera_api
+
+    class R:
+        status_code = 200
+
+        def __init__(self, text):
+            self.text = text
+    rec = "users[0].ClientAddress=10.0.0.9\r\nusers[0].ClientType=DVRIP\r\nusers[1].ClientAddress=10.0.0.9\r\nusers[1].ClientType=Local"
+    nvr = ("users[0].ClientAddress=10.0.0.9\r\nusers[0].ClientType=Local\r\nusers[1].ClientAddress=10.0.0.77\r\n"
+           "users[1].ClientType=DMSS\r\nusers[2].ClientAddress=\r\nusers[2].ClientType=GUI")
+    answers = {"10.0.0.5": rec, "10.0.0.6": rec, "10.0.0.9": nvr}
+    cams = [{"id": "a", "source": "rtsp://admin:pw@10.0.0.5/cam/realmonitor?channel=1"},
+            {"id": "b", "source": "rtsp://admin:pw@10.0.0.6/cam/realmonitor?channel=1"},
+            {"id": "n", "source": "rtsp://admin:pw@10.0.0.9/cam/realmonitor?channel=1"}]
+    ab = camera_api.CameraAbilities()
+    named = []
+    rows = {r["id"]: r for r in ab.watchers(cams, set(), ask=lambda h, u, p: camera_api.who_is_watching(
+        h, u, p, get=lambda path: R(answers[h])), name_of=lambda ip: named.append(ip) or "ALI-PC")}
+    assert rows["a"]["others"] == 0 and rows["a"]["phones"] == 0 and rows["a"]["recorded_by"] == ["10.0.0.9"]
+    assert rows["n"]["is_recorder"] and not rows["a"]["is_recorder"]
+    assert rows["n"]["phones"] == 1 and rows["n"]["others"] == 0       # its own screen (GUI / Local) is not a viewer
+    assert sum(u["screen"] for u in rows["n"]["users"]) == 2
+    # the name of the device that has it open (only real viewers are asked about, not the recorder or its screen)
+    assert named == ["10.0.0.77"]
+    assert [u["device"] for u in rows["n"]["users"] if u["phone"]] == ["ALI-PC"]
+
+
+def test_netbios_answer_gives_the_computer_name():
+    import struct
+    from app import camera_api
+    head = struct.pack(">HHHHHH", 0x4B1D, 0x8400, 0, 1, 0, 0) + b"\x20" + b"C" + b"K" + b"A" * 30 + b"\x00"
+    head += struct.pack(">HHIH", 0x21, 1, 0, 1 + 18 * 2)
+    group = b"WORKGROUP".ljust(15) + b"\x00" + struct.pack(">H", 0x8400)
+    own = b"ALI-LAPTOP".ljust(15) + b"\x00" + struct.pack(">H", 0x0400)
+    assert camera_api._nbstat_name(head + b"\x02" + group + own) == "ALI-LAPTOP"
+    assert camera_api._nbstat_name(b"short") == ""
+    assert camera_api.device_name("8.8.8.8") == ""                   # not on the local network: nobody to ask

@@ -1035,3 +1035,51 @@ def test_quit_only_from_this_pc_and_startup_settings(cfg, monkeypatch):
     c = TestClient(api)
     assert c.get("/api/settings").json()["startup"] == {"with_windows": True, "keep_awake": True}
     assert c.post("/api/settings", json={"startup": {"with_windows": False}}).json()["startup"]["with_windows"] is False
+
+
+def test_closer_look_finds_a_small_person_sitting_still(cfg):
+    """2026-12-02 on Ali's shop: a man sat at the far desk all along and the count said 0. The detector sees him
+    only in a quarter of the picture made bigger; the closer look finds him and keeps him while he sits there."""
+    from app.db import Database
+    from app.detector import SharedDetector
+    from app.pipeline import CameraWorker
+
+    class Boxes:
+        def __init__(self, rows):
+            import torch
+            self.xyxy = torch.tensor([r[0] for r in rows] or [[0.0, 0, 0, 0]][:0]).reshape(-1, 4)
+            self.conf = torch.tensor([r[1] for r in rows])
+        def __len__(self):
+            return len(self.conf)
+
+    class Res:
+        def __init__(self, rows):
+            self.boxes = Boxes(rows)
+
+    sizes = []
+
+    class Model:            # sees the man (top-left of the picture) only in a picture 60% as wide: a quarter
+        def predict(self, frames, **kw):
+            sizes.extend(f.shape[1] for f in frames)
+            return [Res([((100.0, 60.0, 150.0, 130.0), 0.7)] if f.shape[1] < 600 and f[5, 5, 0] else [])
+                    for f in frames]
+
+    d = SharedDetector(cfg, model=Model(), batch=4)
+    w = CameraWorker(cfg["cameras"][0], cfg, Database(cfg["database"], cfg["timezone"]), detector=d)
+    frame = np.zeros((480, 640, 3), np.uint8)
+    frame[5, 5] = 255                                   # the man is in the top-left quarter only
+    t0 = 1000.0
+    try:
+        for i in range(12):
+            w._analyse(frame, t0 + i)
+        assert w.people_now == 1                        # found, and kept while he sits still
+        assert w.close_looks >= 10 and 384 in sizes     # 640 * 0.6: the quarters
+        box = w._seen[0].box
+        assert box == (100.0, 60.0, 150.0, 130.0)       # in the whole picture's place (the top-left quarter)
+        cfg["detector"]["close_look"] = False
+        w2 = CameraWorker(dict(cfg["cameras"][0], id="other"), cfg, w.db, detector=d)
+        for i in range(12):
+            w2._analyse(frame, t0 + i)
+        assert w2.people_now == 0 and w2.close_looks == 0
+    finally:
+        d.stop()
