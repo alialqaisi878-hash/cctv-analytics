@@ -173,7 +173,7 @@
     <section class="view" id="v-cameras">
       <div class="top">
         <div><h1>الكاميرات</h1><div class="sub">أضف كاميرات الشبكة وحدّد خط العد لكل كاميرا</div></div>
-        <div class="tools"><button class="btn ghost" id="add-manual">إضافة يدوية بالـ IP</button><button class="btn" id="discover">بحث عن الكاميرات بالشبكة</button></div>
+        <div class="tools"><button class="btn ghost" id="watchers-open">📱 منو فاتح الكاميرات</button><button class="btn ghost" id="add-manual">إضافة يدوية بالـ IP</button><button class="btn" id="discover">بحث عن الكاميرات بالشبكة</button></div>
       </div>
       <div class="card" id="disc-card" hidden>
         <h2>الكاميرات الموجودة على الشبكة <span class="muted" id="disc-state"></span></h2>
@@ -358,6 +358,13 @@
   <h3>فحص البرنامج</h3>
   <pre id="diag-text" class="ltr" style="direction:ltr;text-align:left;white-space:pre-wrap;max-height:62vh;overflow:auto;background:#0b1220;border-radius:10px;padding:12px;font-size:12px;margin:0"></pre>
   <div class="acts"><button class="btn" id="diag-copy">نسخ</button><a class="btn ghost" href="/api/diagnostics?download=1" download="cctv-diagnostics.txt">تنزيل كملف</a><button class="btn ghost" id="diag-refresh">تحديث</button><button class="btn ghost" data-close>إغلاق</button></div>
+</dialog>
+
+<dialog id="dlg-watchers" class="wide">
+  <h3>منو فاتح الكاميرات هسة <span class="muted" id="watchers-state"></span></h3>
+  <div class="muted" style="margin-bottom:8px">من الكاميرات نفسها: كل تلفون أو حاسبة داخل على الكاميرا هسة. اللي يفتح من التلفون عن طريق المسجّل (NVR) يطلع على كاميرات المسجّل.</div>
+  <div style="max-height:60vh;overflow:auto"><table><thead><tr><th>الكاميرا</th><th>📱 تلفونات</th><th>غيرها</th><th>التفاصيل</th></tr></thead><tbody id="watchers"></tbody></table></div>
+  <div class="acts"><button class="btn ghost" id="watchers-refresh">تحديث</button><button class="btn ghost" data-close>إغلاق</button></div>
 </dialog>
 
 <dialog id="dlg-alert" class="wide">
@@ -566,6 +573,27 @@ async function loadCams() {
   }
   $("k-now").textContent = now;
 }
+
+const WSTATUS = {"ok": "", "login refused": "الكاميرا رفضت الدخول", "not a Dahua camera": "ما تدعم"};
+async function loadWatchers() {
+  $("watchers-state").textContent = "جاري السؤال...";
+  $("watchers").innerHTML = "";
+  try {
+    const r = await j("/api/cameras/watchers");
+    $("watchers-state").textContent = `(${r.phones} تلفون فاتح)`;
+    const rows = r.cameras.slice().sort((a, b) => b.phones - a.phones || b.others - a.others);
+    $("watchers").innerHTML = rows.map(c => {
+      const st = c.status === "ok" ? "" : (WSTATUS[c.status] || "ما جاوبت");
+      const who = c.users.filter(u => !u.this_program).map(u =>
+        `${u.phone ? "📱" : "💻"} <span class="ltr">${esc(u.address)}</span> ${esc(u.client)}${u.since ? ` من ${esc(u.since.slice(11, 16))}` : ""}`).join("<br>");
+      return `<tr><td>${esc(c.name)}${c.shared ? ' <small class="muted">(مسجّل)</small>' : ""}</td>` +
+        `<td><b>${c.status === "ok" ? c.phones : "-"}</b></td><td>${c.status === "ok" ? c.others : "-"}</td>` +
+        `<td>${st ? `<span class="muted">${esc(st)}</span>` : (who || '<span class="muted">ماكو أحد</span>')}</td></tr>`;
+    }).join("");
+  } catch (e) { $("watchers-state").textContent = "تعذر: " + e.message; }
+}
+$("watchers-open").onclick = () => { $("dlg-watchers").showModal(); loadWatchers(); };
+$("watchers-refresh").onclick = loadWatchers;
 
 async function renameCam(id) {
   const old = camName(id);

@@ -339,3 +339,56 @@ def test_quiet_camera_is_left_alone_and_wakes_at_once(cfg_path):
     cfg["detector"]["camera_events"] = False
     ev.alive_at = time.time()
     assert ab.quiet("c1") and not w._camera_says_nobody(time.time())            # switched off in the settings
+
+
+def test_who_has_each_camera_open_on_a_phone(cfg_path, monkeypatch):
+    """2026-12-02: Ali asked which cameras are open on a phone right now, and on how many phones."""
+    from fastapi.testclient import TestClient
+    from app import camera_api, server
+    from app.server import create_app
+
+    class R:
+        def __init__(self, code, text=""):
+            self.status_code, self.text = code, text
+
+    text = "\r\n".join(["users[0].ClientAddress=192.168.1.50", "users[0].ClientType=DMSS", "users[0].Name=admin",
+                        "users[0].LoginTime=2026-12-02 15:10:03", "users[1].ClientAddress=192.168.1.30",
+                        "users[1].ClientType=Web3.0", "users[1].Name=admin", "users[2].ClientAddress=10.9.9.9",
+                        "users[2].ClientType=RTSP", "users[2].Name=admin"])
+    a = camera_api.who_is_watching("cam", "admin", "pw", get=lambda p: R(200, text))
+    assert a["status"] == "ok" and [u["phone"] for u in a["users"]] == [True, False, False]
+    assert camera_api.who_is_watching("cam", "admin", "bad", get=lambda p: R(401))["status"] == "login refused"
+    assert camera_api.who_is_watching("cam", "admin", "pw", get=lambda p: R(404))["users"] == []
+
+    answers = {"10.0.0.5": text, "10.0.0.9": "users[0].ClientAddress=192.168.1.51\r\nusers[0].ClientType=gDMSS\r\n"
+                                              "users[0].Name=boss\r\nusers[1].ClientAddress=192.168.1.52\r\n"
+                                              "users[1].ClientType=iDMSS\r\nusers[1].Name=boss2"}
+    asked = []
+    real = camera_api.who_is_watching
+
+    def ask(host, user, pw):
+        asked.append(host)
+        return real(host, user, pw, get=lambda p: R(200, answers[host]))
+    cams = [{"id": "a", "name": "Shop", "source": "rtsp://admin:pw@10.0.0.5:554/cam/realmonitor?channel=1&subtype=0"},
+            {"id": "b", "name": "NVR 1", "source": "rtsp://admin:pw@10.0.0.9:554/cam/realmonitor?channel=1&subtype=0"},
+            {"id": "c", "name": "NVR 2", "source": "rtsp://admin:pw@10.0.0.9:554/cam/realmonitor?channel=2&subtype=0"},
+            {"id": "d", "name": "Other", "source": "rtsp://10.0.0.7/Streaming/Channels/101"}]
+    ab = camera_api.CameraAbilities()
+    rows = {r["id"]: r for r in ab.watchers(cams, {"10.9.9.9"}, ask=ask)}
+    assert sorted(asked) == ["10.0.0.5", "10.0.0.9"]                     # a recorder is asked once
+    assert rows["a"]["phones"] == 1 and rows["a"]["others"] == 1           # the program's own login is not counted
+    assert [u["this_program"] for u in rows["a"]["users"]] == [False, False, True]
+    assert rows["b"]["phones"] == rows["c"]["phones"] == 2 and rows["b"]["shared"]
+    assert rows["d"]["status"] == "not a Dahua camera" and rows["d"]["phones"] == 0
+    ab.found["a"] = {"status": "login refused (not tried again)"}
+    asked.clear()
+    assert {r["id"]: r for r in ab.watchers(cams, set(), ask=ask)}["a"]["status"] == "login refused"
+    assert "10.0.0.5" not in asked                                         # never asks again with a refused login
+
+    cfg = config.load_config(cfg_path)
+    cfg["cameras"] = cams
+    monkeypatch.setattr(camera_api, "who_is_watching", lambda h, u, p, get=None: ask(h, u, p))
+    monkeypatch.setattr(server, "_own_addresses", lambda: {"10.9.9.9"})
+    r = TestClient(create_app(cfg, start_cameras=False)).get("/api/cameras/watchers").json()
+    assert r["phones"] == 3                                                # 1 on the camera + 2 on the recorder
+    assert {c["id"]: c["phones"] for c in r["cameras"]} == {"a": 1, "b": 2, "c": 2, "d": 0}

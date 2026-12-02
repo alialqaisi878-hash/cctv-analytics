@@ -162,6 +162,46 @@ class CameraEvents:
             backoff = min(backoff * 2, 120.0)
 
 
+# how a camera names the program a user logged in with: phone apps (DMSS, gDMSS, iDMSS, Mobile, P2P app)
+PHONE_WORDS = ("dmss", "mobile", "phone", "android", "iphone", "ipad", "p2p", "easy4ip", "imou")
+
+
+def active_users(text: str) -> list[dict]:
+    """Who is logged in to the camera right now, from its getActiveUserInfoAll answer."""
+    rows: dict[int, dict] = {}
+    for line in text.splitlines():
+        m = re.match(r"\s*users\[(\d+)\]\.(\w+)=(.*)$", line)
+        if m:
+            rows.setdefault(int(m.group(1)), {})[m.group(2)] = m.group(3).strip()
+    out = []
+    for _, r in sorted(rows.items()):
+        client = r.get("ClientType", "")
+        out.append({"name": r.get("Name", ""), "address": r.get("ClientAddress", ""), "client": client,
+                    "since": r.get("LoginTime", ""),
+                    "phone": any(w in client.lower() for w in PHONE_WORDS)})
+    return out
+
+
+def who_is_watching(host: str, user: str, password: str, get=None) -> dict:
+    """Ask the camera (or recorder) who is logged in now. Reads only; never raises."""
+    import httpx
+    own = get is None
+    client = httpx.Client(auth=httpx.DigestAuth(user, password), timeout=TIMEOUT) if own else None
+    get = get or (lambda path: client.get(f"http://{host}{path}"))
+    try:
+        r = get("/cgi-bin/userManager.cgi?action=getActiveUserInfoAll")
+        if r.status_code == 401:
+            return {"status": "login refused", "users": []}
+        if r.status_code != 200:
+            return {"status": f"the camera does not tell (HTTP {r.status_code})", "users": []}
+        return {"status": "ok", "users": active_users(r.text)}
+    except Exception as e:  # noqa: BLE001
+        return {"status": f"no answer ({type(e).__name__})", "users": []}
+    finally:
+        if own:
+            client.close()
+
+
 def _kv(text: str) -> dict[str, str]:
     out = {}
     for line in text.splitlines():
@@ -249,6 +289,38 @@ class CameraAbilities:
             self._listen(cam_id, source)
             log.info("camera %s abilities: %s", cam_id, {k: v for k, v in self.found[cam_id].items() if k != "checked_at"})
             time.sleep(0.5)
+
+    def watchers(self, cameras: list[dict], own_addresses: set[str] | None = None, ask=None) -> list[dict]:
+        """For each Dahua camera: who has it open right now (phones counted apart). Each camera or recorder
+        is asked once, all at the same time. A login the camera refused before is not tried again."""
+        from concurrent.futures import ThreadPoolExecutor
+        ask = ask or who_is_watching
+        own_addresses = own_addresses or set()
+        logins: dict[tuple, list] = {}
+        out = []
+        for cam in cameras:
+            got = login_of(str(cam.get("source", "")))
+            row = {"id": cam["id"], "name": cam.get("name", cam["id"]), "status": "not a Dahua camera",
+                   "phones": 0, "others": 0, "users": []}
+            out.append(row)
+            if got is None:
+                continue
+            if str((self.found.get(cam["id"]) or {}).get("status", "")).startswith("login refused"):
+                row["status"] = "login refused"
+                continue
+            logins.setdefault(got, []).append(row)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            answers = dict(zip(logins, pool.map(lambda k: ask(*k), logins)))
+        for key, rows in logins.items():
+            a = answers[key]
+            users = [dict(u, this_program=u["address"] in own_addresses) for u in a["users"]]
+            for row in rows:
+                row["status"] = a["status"]
+                row["users"] = users
+                row["shared"] = len(rows) > 1          # a recorder: the same people see all its cameras
+                row["phones"] = sum(1 for u in users if u["phone"])
+                row["others"] = sum(1 for u in users if not u["phone"] and not u["this_program"])
+        return out
 
     def _listen(self, cam_id: str, source: str) -> None:
         """Follow the camera's own person detection when it has it switched on."""
