@@ -178,8 +178,70 @@ def active_users(text: str) -> list[dict]:
         client = r.get("ClientType", "")
         out.append({"name": r.get("Name", ""), "address": r.get("ClientAddress", ""), "client": client,
                     "since": r.get("LoginTime", ""),
-                    "phone": any(w in client.lower() for w in PHONE_WORDS)})
+                    "phone": any(w in client.lower() for w in PHONE_WORDS),
+                    # the device's own screen (a recorder's monitor), not someone over the network
+                    "screen": client.upper() == "GUI" or r.get("ClientAddress", "") in ("", "0.0.0.0", "127.0.0.1")})
     return out
+
+
+_NAMES: dict[str, tuple[float, str]] = {}          # address -> (when asked, name): asked again after 10 minutes
+
+
+def _netbios_name(ip: str, timeout: float = 1.0) -> str:
+    """The computer's own name (what Windows calls it), asked over the local network (NetBIOS, UDP 137)."""
+    import socket
+    import struct
+    q = struct.pack(">HHHHHH", 0x4B1D, 0, 1, 0, 0, 0) + b"\x20" + b"CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" + b"\x00" \
+        + struct.pack(">HH", 0x21, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        sk.settimeout(timeout)
+        sk.sendto(q, (ip, 137))
+        data, _ = sk.recvfrom(1024)
+    return _nbstat_name(data)
+
+
+def _nbstat_name(data: bytes) -> str:
+    """The machine's own name from a NetBIOS "node status" answer."""
+    import struct
+    i = 12 + 34 + 10 + 1                        # header, the name asked about, type/class/ttl/length, how many
+    for n in range(data[i - 1] if len(data) >= i else 0):
+        raw = data[i + 18 * n:i + 18 * n + 18]
+        if len(raw) < 18:
+            break
+        flags = struct.unpack(">H", raw[16:18])[0]
+        if raw[15] == 0 and not flags & 0x8000:     # the machine's own (not a group's) name
+            return raw[:15].decode("ascii", "replace").strip()
+    return ""
+
+
+def device_name(ip: str, ask=None) -> str:
+    """A name for the device at this address, if the network knows one ("" when not). Phones usually only
+    have a name when the router gives them one; a Windows PC tells its own name."""
+    import ipaddress
+    import socket
+    now = time.time()
+    hit = _NAMES.get(ip)
+    if hit and now - hit[0] < 600:
+        return hit[1]
+    name = ""
+    try:
+        if ipaddress.ip_address(ip).is_private:
+            if ask is not None:
+                name = ask(ip)
+            else:
+                try:
+                    name = socket.gethostbyaddr(ip)[0].split(".")[0]
+                except OSError:
+                    name = ""
+                if not name or name == ip:
+                    try:
+                        name = _netbios_name(ip)
+                    except OSError:
+                        name = ""
+    except ValueError:
+        name = ""
+    _NAMES[ip] = (now, name)
+    return name
 
 
 def who_is_watching(host: str, user: str, password: str, get=None) -> dict:
@@ -290,7 +352,8 @@ class CameraAbilities:
             log.info("camera %s abilities: %s", cam_id, {k: v for k, v in self.found[cam_id].items() if k != "checked_at"})
             time.sleep(0.5)
 
-    def watchers(self, cameras: list[dict], own_addresses: set[str] | None = None, ask=None) -> list[dict]:
+    def watchers(self, cameras: list[dict], own_addresses: set[str] | None = None, ask=None,
+                 name_of=None) -> list[dict]:
         """For each Dahua camera: who has it open right now (phones counted apart). Each camera or recorder
         is asked once, all at the same time. A login the camera refused before is not tried again."""
         from concurrent.futures import ThreadPoolExecutor
@@ -298,6 +361,8 @@ class CameraAbilities:
         own_addresses = own_addresses or set()
         logins: dict[tuple, list] = {}
         out = []
+        # the cameras and recorders themselves: a recorder recording a camera is logged in to it all day
+        equipment = {g[0] for g in (login_of(str(c.get("source", ""))) for c in cameras) if g}
         for cam in cameras:
             got = login_of(str(cam.get("source", "")))
             row = {"id": cam["id"], "name": cam.get("name", cam["id"]), "status": "not a Dahua camera",
@@ -313,13 +378,43 @@ class CameraAbilities:
             answers = dict(zip(logins, pool.map(lambda k: ask(*k), logins)))
         for key, rows in logins.items():
             a = answers[key]
-            users = [dict(u, this_program=u["address"] in own_addresses) for u in a["users"]]
+            users = [dict(u, this_program=u["address"] in own_addresses,
+                          recorder=u["address"] in equipment and u["address"] != key[0],
+                          screen=u.get("screen", False) or u["address"] == key[0]) for u in a["users"]]
+            for u in users:
+                if u["recorder"] or u["screen"]:
+                    u["phone"] = False
             for row in rows:
                 row["status"] = a["status"]
                 row["users"] = users
+                row["host"] = key[0]
                 row["shared"] = len(rows) > 1          # a recorder: the same people see all its cameras
                 row["phones"] = sum(1 for u in users if u["phone"])
-                row["others"] = sum(1 for u in users if not u["phone"] and not u["this_program"])
+                row["others"] = sum(1 for u in users if not u["phone"] and not u["this_program"] and not u["recorder"]
+                                    and not u["screen"])
+                row["recorded_by"] = sorted({u["address"] for u in users if u["recorder"]})
+        # a recorder: something other cameras are recorded by, or that says so in its model name
+        # a name for each viewing device (the PC's own name, or what the router calls the phone)
+        import ipaddress
+        viewers = {u["address"] for r in out for u in r["users"]
+                   if not (u["recorder"] or u["screen"] or u["this_program"]) and u["address"]}
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            names = dict(zip(viewers, pool.map(name_of or device_name, viewers)))
+        seen_users: set[int] = set()
+        for r in out:
+            if id(r["users"]) in seen_users:
+                continue
+            seen_users.add(id(r["users"]))
+            for u in r["users"]:
+                u["device"] = names.get(u["address"], "")
+                try:
+                    u["outside"] = bool(u["address"]) and not ipaddress.ip_address(u["address"]).is_private
+                except ValueError:
+                    u["outside"] = False
+        recorders = {h for r in out for h in r.get("recorded_by", [])}
+        for row in out:
+            model = str((self.found.get(row["id"]) or {}).get("model", "")).upper()
+            row["is_recorder"] = row.get("host") in recorders or "NVR" in model or "XVR" in model or "DVR" in model
         return out
 
     def _listen(self, cam_id: str, source: str) -> None:

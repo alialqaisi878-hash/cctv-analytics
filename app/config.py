@@ -19,6 +19,7 @@ DEFAULTS: dict[str, Any] = {
         "confidence": 0.5,          # how sure the detector must be that it sees a person
         "process_fps": 8,           # frames analysed per second per camera
         "stream": "fast",           # fast = the camera's light second stream when it has one, high = full quality
+        "close_look": True,         # nobody found: now and then look again at the picture in quarters (far, sitting people)
         "camera_events": True,      # cameras that find people themselves: look hard only while they see someone
         "imgsz": 640,
         "device": None,             # None = auto (GPU if available), or "cpu", "0"
@@ -319,7 +320,7 @@ EDITABLE = {
                "api_url": _text(200), "send_images": bool, "kinds": _kinds, "send_locations": bool},
     "server": {"password": _text(100)},
     "detector": {"process_fps": _int(1, 30), "confidence": _float(0.05, 0.95), "stream": _choice("fast", "high"),
-                 "camera_events": bool},
+                 "camera_events": bool, "close_look": bool},
     "updates": {"auto_install": bool},
     "startup": {"with_windows": bool, "keep_awake": bool},
 }

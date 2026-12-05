@@ -311,6 +311,7 @@
         <div class="card"><h2>الأداء</h2>
           <div class="field"><label for="s-stream">جودة بث الكاميرات<small>"سريع" يستخدم البث الثاني الخفيف للكاميرا: صورة سلسة وضغط أقل بكثير على الحاسبة</small></label><select id="s-stream"><option value="fast">سريع (ينصح به)</option><option value="high">جودة عالية (أبطأ)</option></select></div>
           <label style="margin-top:8px"><input type="checkbox" id="s-camev"> خلي الكاميرا تكشف الأشخاص بنفسها <small>الكاميرات اللي بيها كشف إنسان: البرنامج يفحصها كل 30 ثانية لمن ما بيها أحد، وفوراً لمن تكول اكو شخص. يخفف الحاسبة كلش</small></label>
+          <label style="margin-top:8px"><input type="checkbox" id="s-close"> دوّر على الأشخاص الصغار والكاعدين <small>إذا ما لكه أحد، كل 20 ثانية يقسم الصورة 4 ويفحص كل ربع مكبّر: يلكه الكاعد ورا ميز بعيد</small></label>
           <div class="field"><label for="s-fps">عدد الصور المحللة بالثانية لكل كاميرا<small>أقل = ضغط أقل على الحاسبة</small></label><input type="number" id="s-fps" min="1" max="30"></div>
           <div class="field"><label for="s-conf">حساسية كشف الأشخاص<small>من 0.05 إلى 0.95. أعلى = أدق وما يأخذ أشياء مو أشخاص، أقل = يكشف أكثر بس يغلط أكثر. المقترح 0.5</small></label><input type="number" id="s-conf" min="0.05" max="0.95" step="0.05"></div>
         </div>
@@ -581,14 +582,18 @@ async function loadWatchers() {
   try {
     const r = await j("/api/cameras/watchers");
     $("watchers-state").textContent = `(${r.phones} تلفون فاتح)`;
-    const rows = r.cameras.slice().sort((a, b) => b.phones - a.phones || b.others - a.others);
+    const rows = r.cameras.slice().sort((a, b) => (b.is_recorder - a.is_recorder) || b.phones - a.phones || b.others - a.others);
     $("watchers").innerHTML = rows.map(c => {
       const st = c.status === "ok" ? "" : (WSTATUS[c.status] || "ما جاوبت");
-      const who = c.users.filter(u => !u.this_program).map(u =>
-        `${u.phone ? "📱" : "💻"} <span class="ltr">${esc(u.address)}</span> ${esc(u.client)}${u.since ? ` من ${esc(u.since.slice(11, 16))}` : ""}`).join("<br>");
-      return `<tr><td>${esc(c.name)}${c.shared ? ' <small class="muted">(مسجّل)</small>' : ""}</td>` +
+      const rec = (c.recorded_by || []).length ? `<span class="muted">🗄️ يسجّل منها المسجّل <span class="ltr">${esc(c.recorded_by.join(", "))}</span></span><br>` : "";
+      const screen = c.users.some(u => u.screen && !u.recorder) ? `<span class="muted">🖥️ شاشة الجهاز نفسه مفتوحة (مو تلفون)</span><br>` : "";
+      const who = c.users.filter(u => !u.this_program && !u.recorder && !u.screen).map(u =>
+        `${u.phone ? "📱" : "💻"} ${u.device ? `<b class="ltr">${esc(u.device)}</b> ` : ""}<span class="ltr">${esc(u.address)}</span> ${esc(u.client)}` +
+        `${u.outside ? ' <small class="muted">(من برّا، عن طريق الإنترنت)</small>' : (u.device ? "" : ' <small class="muted">(جهاز ما يكول اسمه)</small>')}` +
+        `${u.since ? ` من ${esc(u.since.slice(11, 16))}` : ""}`).join("<br>");
+      return `<tr${c.is_recorder ? ' style="background:#1e293b"' : ""}><td>${c.is_recorder ? "🗄️ " : ""}${esc(c.name)} <small class="muted ltr">${esc(c.host || "")}</small>${c.is_recorder ? ' <small class="muted">(مسجّل NVR: التلفونات تفتح من هنا)</small>' : ""}</td>` +
         `<td><b>${c.status === "ok" ? c.phones : "-"}</b></td><td>${c.status === "ok" ? c.others : "-"}</td>` +
-        `<td>${st ? `<span class="muted">${esc(st)}</span>` : (who || '<span class="muted">ماكو أحد</span>')}</td></tr>`;
+        `<td>${st ? `<span class="muted">${esc(st)}</span>` : rec + screen + (who || '<span class="muted">ماكو تلفون ولا حاسبة</span>')}</td></tr>`;
     }).join("");
   } catch (e) { $("watchers-state").textContent = "تعذر: " + e.message; }
 }
@@ -983,7 +988,7 @@ async function loadSettings() {
   $("n-state").textContent = info.notify && info.notify.last_error ? "آخر خطأ: " + info.notify.last_error : "";
   $("s-rep").value = s.agent.daily_report_time;
   $("s-blur").checked = s.privacy.blur_people; $("s-notice").checked = s.privacy.show_notice; $("s-ret").value = s.privacy.retention_days;
-  $("s-fps").value = s.detector.process_fps; $("s-conf").value = s.detector.confidence; $("s-stream").value = s.detector.stream || "fast"; $("s-camev").checked = s.detector.camera_events !== false;
+  $("s-fps").value = s.detector.process_fps; $("s-conf").value = s.detector.confidence; $("s-stream").value = s.detector.stream || "fast"; $("s-camev").checked = s.detector.camera_events !== false; $("s-close").checked = s.detector.close_look !== false;
   $("s-pass").value = ""; $("s-pass-state").textContent = s.server.has_password ? "مفعّلة. اكتب كلمة جديدة لتغييرها" : "اختياري: يطلبها البرنامج عند الفتح";
   const hz = s.hazard || {}; $("h-on").checked = !!hz.enabled; $("h-fire").checked = hz.fire !== false; $("h-smoke").checked = hz.smoke !== false;
   const chosen = new Set(hz.flame_cameras || []);
@@ -1004,7 +1009,7 @@ $("save").onclick = async () => {
     faces: {enabled: $("s-faces").checked, threshold: $("s-thr").value},
     notify: {provider: $("n-prov").value, instance: $("n-inst").value, to: $("n-to").value, api_url: $("n-url").value, send_images: $("n-img").checked, send_locations: $("n-loc").checked,
              kinds: [...document.querySelectorAll("#n-kinds input:checked")].map(i => i.value)},
-    detector: {process_fps: $("s-fps").value, confidence: $("s-conf").value, stream: $("s-stream").value, camera_events: $("s-camev").checked},
+    detector: {process_fps: $("s-fps").value, confidence: $("s-conf").value, stream: $("s-stream").value, camera_events: $("s-camev").checked, close_look: $("s-close").checked},
     server: {}, updates: {auto_install: $("s-auto").checked},
     startup: {with_windows: $("s-boot").checked, keep_awake: $("s-awake").checked},
     hazard: {enabled: $("h-on").checked, fire: $("h-fire").checked, smoke: $("h-smoke").checked, every_s: $("h-every").value,
