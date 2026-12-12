@@ -645,7 +645,7 @@ def create_app(cfg: dict, start_cameras: bool = True) -> FastAPI:
                   f"sent {core.notifier.sent}, last error: {core.notifier.last_error or '-'}"]
         if core.detector is not None:
             d = core.detector.snapshot()
-            lines.append(f"shared detector: {d['status']}, engine {d['engine'] or '-'}, {d['rate']} pictures/s for all cameras, busy {int(d['busy'] * 100)}%, "
+            lines.append(f"shared detector: {d['status']}, engine {d['engine'] or '-'}, stronger model for closer looks {d.get('close_model', '-')}, {d['rate']} pictures/s for all cameras, busy {int(d['busy'] * 100)}%, "
                          f"{d['batch']} at a time ({d['batch_s']} s each), waiting {d['waiting']}" + (f", last error: {d['error']}" if d["error"] else ""))
         t_cpu, t_wall = time.process_time(), time.time()
         time.sleep(1.0)

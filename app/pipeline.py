@@ -16,6 +16,7 @@ import numpy as np  # noqa: E402
 from .analytics import LineCounter, ZoneTracker
 from .config import in_working_hours
 from .db import Database
+from .detector import tile_spots
 from .discovery import sub_stream_url
 from .flame import MAX_CAMERAS, FlameWatch
 
@@ -24,6 +25,8 @@ PERSON = 0  # COCO class id
 MIN_PERSON_H = 0.04    # boxes smaller than this part of the picture height are ignored
 HOLD_S = 3.0           # a person the detector misses for a moment still counts for this long
 QUIET_S = 30.0          # when the detector is busy, a camera where nothing moves is still analysed this often
+CLOSE_ALL_S = 300.0    # ... and every part of the picture this often, moved or not
+MOVED_S = 120.0        # "moved lately": in the last 2 minutes
 CLOSE_S = 20.0         # nobody found: look closer (the picture in quarters) this often; 60 s when the PC is busy
 GHOST_S = 600          # things seen weakly and never accepted are remembered this long (so they are not "new" again)
 VIEW_WIDTH = 1280      # pictures shown/saved are scaled down to this width (cameras often send 4-8 MP)
@@ -91,6 +94,9 @@ class CameraWorker(threading.Thread):
         self.analysed_at = 0.0                  # when the last picture was analysed
         self._close_at = 0.0                    # the last closer look (quarters) at this camera
         self._close_found = -1e9                # when a closer look last found someone
+        self._close_tiles: list[int] = []       # ... and in which quarters
+        self._close_all_at = -1e9               # when every quarter was last looked at
+        self._moved_at = None                   # when each small square of the picture last moved
         self.close_looks = 0
         self.best_conf = 0.0                    # how sure the detector was about its best "person" lately
         self._best_at = 0.0
@@ -303,6 +309,10 @@ class CameraWorker(threading.Thread):
                 self.idle_skips += 1
                 return False
             moving = self._moving(frame)
+            if moving is not None:
+                if self._moved_at is None or self._moved_at.shape != moving.shape:
+                    self._moved_at = np.full(moving.shape, -1e9, np.float64)
+                self._moved_at[moving] = ts
             dets = None
             if self.detector is not None and self._model is None:
                 weight = self._priority(moving)
@@ -326,30 +336,63 @@ class CameraWorker(threading.Thread):
             return True
 
     def _closer_look(self, frame: np.ndarray, ts: float, dets, weight: float):
-        """Nobody found in the whole picture: now and then look again at it in quarters. 2026-12-02 on Ali's
-        shop: a man sitting at the far desk, small and half behind the desk, was never seen in the whole picture."""
+        """Nobody found in the whole picture: look again at it in quarters, with the stronger model, where
+        something moved lately. 2026-12-02 on Ali's shop: a man sitting at the far desk, small and half behind it,
+        was never seen in the whole picture; 2026-12-12: a man bent over a workbench, seen from above, neither."""
         if not self.cfg["detector"].get("close_look", True) or not hasattr(self.detector, "detect_tiles"):
             return dets
         sure = float(self.cam.get("confidence") or self.cfg["detector"]["confidence"])
         if any(c >= sure for _, c in dets):
             return dets
-        if any(s.ok for s in self._seen) or ts - self._close_found < 60:
+        here = any(s.ok for s in self._seen) or ts - self._close_found < 60
+        if here:
             every = 0.0                         # someone is here (or the last closer look found someone): keep
                                                 # looking closely, or the person sitting still is lost again
         else:
             every = CLOSE_S * (3 if getattr(self.detector, "busy", 0.0) > 0.8 else 1)
         if ts - self._close_at < every:
             return dets
+        h, w = frame.shape[:2]
+        spots = tile_spots(w, h)
+        if here and self._close_tiles:
+            only = set(self._close_tiles)       # where the person was found: one quarter, not four
+        elif ts - self._close_all_at >= CLOSE_ALL_S:
+            only, self._close_all_at = set(range(len(spots))), ts
+        else:
+            only = {i for i, t in enumerate(spots) if self._moved_lately((t[0], t[1], t[0] + t[2], t[1] + t[3]),
+                                                                         w, h, ts)}
         self._close_at = ts
-        more = self.detector.detect_tiles(self.id, frame, weight, self.analysed_at or None) or []
+        if not only:
+            return dets                         # nothing moved anywhere for minutes: nobody to look for
+        more = self.detector.detect_tiles(self.id, frame, weight, self.analysed_at or None, only=only) or []
         self.close_looks += 1
-        if any(c >= sure for _, c in more):
+        # the stronger model, on a part made bigger, a little under the bar, where something moved lately: a
+        # person. (A coat on a chair does not move; the man at the workbench scored exactly on the bar.)
+        more = [(b, max(c, sure) if c >= 0.8 * sure and self._moved_lately(b, w, h, ts) else c) for b, c in more]
+        found = [b for b, c in more if c >= sure]
+        if found:
             self._close_found = ts
+            self._close_tiles = [i for i, t in enumerate(spots)
+                                 if any(_iou(b, (max(b[0], t[0]), max(b[1], t[1]), min(b[2], t[0] + t[2]),
+                                                 min(b[3], t[1] + t[3]))) > 0.9 for b in found)][:2]
+        elif not here:
+            self._close_tiles = []
         out = list(dets)
         for b, c in sorted(more, key=lambda d: -d[1]):      # the quarters overlap: the same person once
             if all(_iou(b, o) <= 0.4 for o, _ in out):
                 out.append((b, c))
         return out
+
+    def _moved_lately(self, box, w: int, h: int, ts: float, within: float = MOVED_S) -> bool:
+        """Something moved inside this part of the picture in the last minutes."""
+        m = self._moved_at
+        if m is None:
+            return True                         # not known yet: look
+        mh, mw = m.shape
+        x1, y1 = max(int(box[0] / w * mw), 0), max(int(box[1] / h * mh), 0)
+        x2, y2 = min(int(box[2] / w * mw) + 1, mw), min(int(box[3] / h * mh) + 1, mh)
+        part = m[y1:y2, x1:x2]
+        return bool(part.size) and int((ts - part < within).sum()) >= 3
 
     def _camera_says_nobody(self, ts: float) -> bool:
         """The camera finds people by itself, its news is fresh, it sees nobody, nobody is being followed here,
