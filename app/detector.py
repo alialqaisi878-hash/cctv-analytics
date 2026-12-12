@@ -48,6 +48,15 @@ def _plain_dirs(near: Path):
             yield d
 
 
+CLOSE_MODEL = Path(__file__).resolve().parent / "models" / "people" / "yolo11s.pt"   # the stronger model
+
+
+def tile_spots(w: int, h: int) -> list[tuple[int, int, int, int]]:
+    """The 4 overlapping quarters of a picture: (x, y, width, height)."""
+    tw, th = int(w * TILE), int(h * TILE)
+    return [(x, y, tw, th) for y in (0, h - th) for x in (0, w - tw)]
+
+
 class _Request:
     __slots__ = ("cam", "frame", "weight", "since", "done", "result", "error")
 
@@ -76,6 +85,8 @@ class SharedDetector:
         self.batch_s = 0.0                      # seconds one batch takes
         self.busy = 0.0                         # share of the time the detector is working (1.0 = flat out)
         self.last_error = ""
+        self._close = None                      # the stronger model for closer looks (loaded after the first)
+        self.close_status = "not loaded"
         self._count = 0
         self._thread = threading.Thread(target=self._run, daemon=True, name="detector")
         self._thread.start()
@@ -108,17 +119,18 @@ class SharedDetector:
             raise req.error
         return req.result
 
-    def detect_tiles(self, cam: str, frame, weight: float = 1.0, since: float | None = None, timeout: float = 6.0):
-        """A closer look: the picture in 4 overlapping quarters, each made as big as a whole picture, so a small or
-        half-hidden person (sitting at a far desk) is big enough for the detector. Boxes come back in the whole
-        picture's coordinates; None when the detector had no time."""
+    def detect_tiles(self, cam: str, frame, weight: float = 1.0, since: float | None = None, timeout: float = 6.0,
+                     only=None):
+        """A closer look: the picture in 4 overlapping quarters (or only the ones asked for), each made as big as
+        a whole picture and looked at by the stronger model when there is one, so a small, half-hidden or bent-over
+        person is found. Boxes come back in the whole picture's coordinates."""
         h, w = frame.shape[:2]
-        tw, th = int(w * TILE), int(h * TILE)
-        spots = [(x, y) for y in (0, h - th) for x in (0, w - tw)]
         reqs = []
         since = time.time() - 5 if since is None else since
         with self._cond:
-            for i, (x, y) in enumerate(spots):
+            for i, (x, y, tw, th) in enumerate(tile_spots(w, h)):
+                if only is not None and i not in only:
+                    continue
                 key = f"{cam}#close{i}"
                 old = self._pending.pop(key, None)
                 if old is not None:
@@ -150,7 +162,7 @@ class SharedDetector:
     def snapshot(self) -> dict:
         return {"status": self.status, "rate": round(self.rate, 1), "busy": round(self.busy, 2),
                 "batch_s": round(self.batch_s, 2),
-                "batch": self.batch, "engine": self.engine, "waiting": len(self._pending), "error": self.last_error}
+                "batch": self.batch, "engine": self.engine, "close_model": self.close_status, "waiting": len(self._pending), "error": self.last_error}
 
     # ---------- the detector thread ----------
     def _load(self):
@@ -165,21 +177,44 @@ class SharedDetector:
         from ultralytics import YOLO  # imported lazily: heavy
         det = self.cfg["detector"]
         self._model = YOLO(det["model"])
-        engine = "pytorch"
-        if self._wants_openvino(det):
+        self._model, self.engine = self._fast(self._model, det, first=True)
+        if det.get("close_model", True) and CLOSE_MODEL.exists():
+            threading.Thread(target=self._load_close, daemon=True, name="detector-close").start()
+
+    def _fast(self, model, det: dict, first: bool = False):
+        """The model on the fast engine when the PC can (OpenVINO), else as it is."""
+        if not self._wants_openvino(det):
+            return model, "pytorch"
+        if first:
             self.status = "preparing the fast engine (first start only, about a minute)"
-            try:
-                path = self._openvino_model(self._model, det)
-                fast = YOLO(str(path), task="detect")
+        try:
+            from ultralytics import YOLO
+            path = self._openvino_model(model, det)
+            fast = YOLO(str(path), task="detect")
+            with ENGINE_LOCK:
                 fast.predict([np.zeros((det["imgsz"], det["imgsz"], 3), np.uint8)] * 2, imgsz=det["imgsz"],
                              classes=[PERSON], verbose=False)       # proves it works before the cameras use it
-                self._model, engine = fast, "openvino"
-                if not self._fixed:
-                    self.max_batch = 8          # OpenVINO gets faster per picture with bigger batches
-            except Exception as e:  # noqa: BLE001 - the normal engine still works, only slower
-                self.last_error = f"fast engine not used: {type(e).__name__}: {e}"[:300]
-                log.exception("OpenVINO engine could not be prepared, using PyTorch")
-        self.engine = engine
+            if first and not self._fixed:
+                self.max_batch = 8              # OpenVINO gets faster per picture with bigger batches
+            return fast, "openvino"
+        except Exception as e:  # noqa: BLE001 - the normal engine still works, only slower
+            self.last_error = f"fast engine not used: {type(e).__name__}: {e}"[:300]
+            log.exception("OpenVINO engine could not be prepared, using PyTorch")
+            return model, "pytorch"
+
+    def _load_close(self) -> None:
+        """The stronger model, in the background: the cameras are analysed with the first model meanwhile."""
+        try:
+            self.close_status = "loading"
+            from ultralytics import YOLO
+            # one engine job at a time (two at once hung OpenVINO for good): preparing it the very first time
+            # takes about a minute, during which the cameras wait; after that it loads in a second
+            with ENGINE_LOCK:
+                model, engine = self._fast(YOLO(str(CLOSE_MODEL)), self.cfg["detector"])
+            self._close, self.close_status = model, f"ready ({engine})"
+        except Exception as e:  # noqa: BLE001 - closer looks then use the first model
+            self.close_status = f"not used: {type(e).__name__}: {e}"[:200]
+            log.exception("the stronger model for closer looks could not be loaded")
 
     @staticmethod
     def _wants_openvino(det: dict) -> bool:
@@ -260,9 +295,12 @@ class SharedDetector:
                     del self._pending[r.cam]
             t0 = time.time()
             try:
-                out = self._infer([r.frame for r in take])
-                for r, dets in zip(take, out):
-                    r.result = dets
+                close = [r for r in take if "#close" in r.cam] if self._close is not None else []
+                plain = [r for r in take if r not in close]
+                for group, model in ((plain, self._model), (close, self._close)):
+                    if group:
+                        for r, dets in zip(group, self._infer([r.frame for r in group], model)):
+                            r.result = dets
             except Exception as e:  # noqa: BLE001
                 self.last_error = f"{type(e).__name__}: {e}"[:300]
                 log.exception("detector failed on %d pictures", len(take))
@@ -283,14 +321,15 @@ class SharedDetector:
                 self.busy = 0.7 * self.busy + 0.3 * min(work / (t1 - t_prev), 1.0)
                 t_prev, work, self._count = t1, 0.0, 0
 
-    def _infer(self, frames) -> list[list]:
+    def _infer(self, frames, model=None) -> list[list]:
+        model = self._model if model is None else model
         det = self.cfg["detector"]
         # weaker guesses too (also for a camera set to be more sensitive): each camera decides which are people
         sure = min([float(det["confidence"])] + [float(c["confidence"]) for c in self.cfg.get("cameras", [])
                                                  if c.get("confidence")])
         low = min(sure, max(0.2, sure * 0.5))
-        with engine_guard(self._model):
-            res = self._model.predict(frames, classes=[PERSON], conf=low, imgsz=det["imgsz"], device=det.get("device"),
+        with engine_guard(model):
+            res = model.predict(frames, classes=[PERSON], conf=low, imgsz=det["imgsz"], device=det.get("device"),
                                   verbose=False)
         out = []
         for r in res:

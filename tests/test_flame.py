@@ -184,3 +184,25 @@ def test_lighter_held_by_a_person_is_still_caught(cfg):  # noqa: F811
             _lighter(f)
     alerts = _watch(cfg, draw, w=w)
     assert len(alerts) == 1
+
+
+def test_nothing_in_front_of_a_sunlit_door_is_a_flame(cfg):  # noqa: F811
+    """2026-12-12 on Ali's shop, twice in three minutes: a shoulder, then a red shirt out in the street, moving
+    in front of the open door to the sunny street. The same thing away from the door still alerts."""
+    from app.flame import FlameWatch
+
+    def run(x):
+        w = Catch()
+        fw = FlameWatch(w, cfg)
+        fw.stop()
+        fps = 12.0
+        for i in range(-int(WARM * fps), 120):
+            f = _scene(i)
+            cv2.rectangle(f, (300, 40), (420, 200), (250, 252, 255), -1)       # the door: daylight, always there
+            if i >= 0 and 5.0 <= i / fps < 5.6:
+                _lighter(f, x=x, y=140)
+            fw.check(cv2.imdecode(cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 70])[1], 1), 1000 + WARM + i / fps)
+        return w.alerts
+
+    assert run(292) == []           # at the door's edge: light behind it
+    assert len(run(600)) == 1       # the same flame in the room, away from the door

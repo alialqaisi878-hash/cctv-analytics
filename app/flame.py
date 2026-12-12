@@ -14,6 +14,9 @@ Near a person (now or in the last 3 seconds) a spot must also have a white-hot m
 or a sunlit door edge moving as someone walks past is warm coloured too. Nothing alerts in the first minute after
 the program starts, while it learns what is normal in the picture.
 
+A spot in front of a place that is normally bright (an open door to the sunny street, a window) never alerts:
+people and cars passing in front of daylight look exactly like a small flame to this check.
+
 When all of this holds, the camera alerts with the whole picture marked and a close-up of the flame.
 """
 from __future__ import annotations
@@ -46,6 +49,9 @@ PEOPLE_S = 3.0              # where a person is or was in the last seconds ...
 HOT, HOT_PX = 250, 2        # ... a spot needs a white-hot middle (a real flame), not just warm colour (skin,
                             # a shoe, a door edge in the sun moving as someone walks past)
 STILL = 8                   # ... and to stay at the same place (pixels): a lighter is held still to light
+BACKDROP, BACKDROP_PART = 190, 0.2   # a spot whose surroundings are normally this bright (an open door to the sunny
+BACKDROP_PX = 12                     # street, a window) is something passing in front of the light, never a flame:
+                                     # 2026-12-12, two false alerts at the shop door (a shoulder, a red shirt outside)
 
 
 class FlameWatch:
@@ -125,6 +131,7 @@ class FlameWatch:
             self._delay.clear()
             return []
         new = v - self._bg
+        usual = self._bg.copy()                             # how bright each place normally is (before this picture)
         grey = float(sat.mean()) < 12                       # night: the camera sends black and white
         if grey:
             flame = (val >= 250) & (new >= 70)
@@ -178,6 +185,8 @@ class FlameWatch:
                 continue
             if self._on_person(s, people) and not self._hot_and_still(s):
                 continue
+            if self._against_light(s, usual):
+                continue
             x, y, w, h = s[4]
             box = (x / k, y / k, (x + w) / k, (y + h) / k)
             self.last_spot = f"{int(box[0])},{int(box[1])} {s[2]} px"
@@ -205,6 +214,13 @@ class FlameWatch:
     def _on_person(s, people) -> bool:
         x, y = s[0], s[1]
         return any(x1 <= x <= x2 and y1 <= y <= y2 for x1, y1, x2, y2 in people)
+
+    @staticmethod
+    def _against_light(s, usual: np.ndarray) -> bool:
+        """The place around the spot is normally bright: daylight behind whatever is passing."""
+        x, y, w, h = s[4]
+        part = usual[max(y - BACKDROP_PX, 0):y + h + BACKDROP_PX, max(x - BACKDROP_PX, 0):x + w + BACKDROP_PX]
+        return bool(part.size) and float((part >= BACKDROP).mean()) >= BACKDROP_PART
 
     def _hot_and_still(self, s) -> bool:
         """A real flame in a hand: a white-hot middle, at the same place in the pictures it was seen in."""
