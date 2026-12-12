@@ -1054,6 +1054,12 @@ $("n-test").onclick = async () => {
   $("n-test").disabled = false;
 };
 $("upd-check").onclick = async () => {
+  if ($("upd-check").dataset.install) {       // an update is waiting: this button installs it, right here
+    window.scrollTo(0, 0);
+    if ($("upd-btn")) $("upd-btn").click();
+    $("upd-check").disabled = true; $("s-upd").textContent = "جاري تنزيل وتثبيت التحديث... البرنامج يرجع يشتغل خلال دقيقة";
+    return;
+  }
   $("upd-check").disabled = true; $("s-upd").textContent = "جاري التحقق...";
   try { const u = await post("/api/update/check"); $("s-upd").textContent = u.available ? `نسخة جديدة متوفرة: ${u.latest}` : (u.error ? `تعذر التحقق: ${u.error}` : "عندك أحدث نسخة"); loadUpdate(); }
   catch (e) { $("s-upd").textContent = "تعذر التحقق: " + e.message; }
@@ -1065,6 +1071,9 @@ async function loadUpdate() {
   const u = await j("/api/update"); const box = $("update");
   if (u.installing) { box.hidden = false; box.textContent = "جاري تثبيت التحديث... البرنامج راح يرجع يشتغل خلال دقيقة."; return; }
   if (!u.available) { box.hidden = true; return; }
+  // the same in Settings, next to the version: the bar at the top is out of sight there
+  $("upd-check").dataset.install = "1"; $("upd-check").textContent = "تحديث الآن"; $("upd-check").classList.remove("ghost");
+  if ($("s-upd")) $("s-upd").textContent = `نسخة جديدة متوفرة: ${u.latest}`;
   if ($("upd-btn")) return;
   box.hidden = false;
   box.innerHTML = `<span>نسخة جديدة متوفرة: <b class="ltr">${esc(u.latest)}</b> (عندك <span class="ltr">${esc(u.current)}</span>).</span><button class="btn small" id="upd-btn">تحديث الآن</button>`;
